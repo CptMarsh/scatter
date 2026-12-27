@@ -613,7 +613,6 @@ func _create_collision(body: StaticBody3D, t: Transform3D) -> void:
 		_body_rid = PhysicsServer3D.body_create()
 		PhysicsServer3D.body_set_mode(_body_rid, PhysicsServer3D.BODY_MODE_STATIC)
 		PhysicsServer3D.body_set_state(_body_rid, PhysicsServer3D.BODY_STATE_TRANSFORM, global_transform)
-		PhysicsServer3D.body_set_space(_body_rid, get_world_3d().space)
 
 	for c in body.get_children():
 		if c is CollisionShape3D:
@@ -765,6 +764,11 @@ func _on_transforms_ready(new_transforms: ProtonScatterTransformList) -> void:
 			_update_duplicates()
 		2:
 			_update_particles_system()
+
+	# Add the body to the space only after it has all its shapes. Jolt rebuilds the
+	# whole body each time a shape is added to a body that is already in a space.
+	if _body_rid.is_valid():
+		PhysicsServer3D.body_set_space(_body_rid, get_world_3d().space)
 
 	update_gizmos()
 	build_version += 1
