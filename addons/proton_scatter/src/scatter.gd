@@ -13,6 +13,9 @@ const ProtonScatterPhysicsHelper := preload("./common/physics_helper.gd")
 const ProtonScatterTransformList := preload("./common/transform_list.gd")
 const ProtonScatterUtil := preload('./common/scatter_util.gd')
 
+# In the editor, a rebuild starts this long after the last change, in seconds.
+const REBUILD_DELAY := 0.25
+
 @export_group("General")
 
 ## Controls whether the scatter system is active. When disabled, all scattered objects
@@ -168,6 +171,7 @@ var build_version := 0
 # Internal variables
 var _thread: Thread
 var _rebuild_queued := false
+var _rebuild_wait := 0.0 # Seconds until the rebuild starts. 0 when no rebuild waits.
 var _dependency_parent
 var _physics_helper: ProtonScatterPhysicsHelper
 var _body_rid: RID
@@ -176,6 +180,8 @@ var _ignore_transform_notification = false
 
 
 func _ready() -> void:
+	set_process(_rebuild_wait > 0.0)
+
 	if Engine.is_editor_hint() or enable_updates_in_game:
 		set_notify_transform(true)
 		child_exiting_tree.connect(_on_child_exiting_tree)
@@ -191,11 +197,32 @@ func _ready() -> void:
 
 func _exit_tree():
 	if is_thread_running():
-		modifier_stack.stop_update()
+		# Repeat the stop: each modifier clears it when it starts, and a modifier can
+		# wait for the main thread, which is blocked here.
+		while _thread.is_alive():
+			modifier_stack.stop_update()
+			OS.delay_msec(1)
 		_thread.wait_to_finish()
 		_thread = null
+		if Engine.is_editor_hint():
+			# The editor removes the scene from the tree when another tab opens.
+			# Start again when it comes back.
+			_rebuild_wait = REBUILD_DELAY
+			set_process(true)
 
 	_clear_collision_data()
+
+
+# Only runs while a rebuild waits. A drag gives one rebuild, after the mouse release.
+func _process(delta: float) -> void:
+	if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT):
+		return
+	_rebuild_wait -= delta
+	if _rebuild_wait > 0.0 or is_thread_running():
+		return
+	_rebuild_wait = 0.0
+	set_process(false)
+	_rebuild(true)
 
 
 func _get_property_list() -> Array[Dictionary]:
@@ -293,6 +320,11 @@ func is_thread_running() -> bool:
 	return _thread != null and _thread.is_started()
 
 
+# True while the output does not show the latest changes yet.
+func is_rebuilding() -> bool:
+	return is_processing() or _rebuild_queued or is_thread_running()
+
+
 # Used by some modifiers to retrieve a physics helper node
 func get_physics_helper() -> ProtonScatterPhysicsHelper:
 	return _physics_helper
@@ -332,13 +364,17 @@ func full_rebuild():
 	if not is_inside_tree():
 		return
 
-	_rebuild_queued = false
+	_rebuild_wait = 0.0
+	set_process(false)
+	clear_output()
 
 	if is_thread_running():
-		await _thread.wait_to_finish()
-		_thread = null
+		# Do not block here: a modifier can wait for the main thread.
+		_rebuild_queued = true
+		modifier_stack.stop_update()
+		return
 
-	clear_output()
+	_rebuild_queued = false
 	_rebuild(true)
 
 
@@ -346,10 +382,18 @@ func full_rebuild():
 # per frame. (Happens when the Scatter node is moved, which triggers the
 # TRANSFORM_CHANGED notification in every children, which in turn notify the
 # parent Scatter node back about the changes).
+# In the editor, it waits until the mouse is released and the changes stop.
 func rebuild(force_discover := false) -> void:
 	update_gizmos()
 
 	if not is_inside_tree() or not is_ready:
+		return
+
+	if Engine.is_editor_hint():
+		_rebuild_wait = REBUILD_DELAY
+		set_process(true)
+		if is_thread_running():
+			modifier_stack.stop_update() # Its result is already out of date
 		return
 
 	if is_thread_running():
@@ -741,7 +785,11 @@ func _on_transforms_ready(new_transforms: ProtonScatterTransformList) -> void:
 
 	if _rebuild_queued:
 		_rebuild_queued = false
-		rebuild.call_deferred()
+		_rebuild.call_deferred(true)
+		return
+
+	# Out of date, or stopped before it was complete
+	if is_processing() or not is_inside_tree():
 		return
 
 	transforms = new_transforms

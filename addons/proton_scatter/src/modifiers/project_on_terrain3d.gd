@@ -6,6 +6,10 @@
 # Source: addons/terrain_3d/extras/3rd_party/project_on_terrain3d.gd (Terrain3D 1.1.0),
 # https://github.com/TokisanGames/Terrain3D, MIT License (same terms as LICENSE.md).
 # It needs the Terrain3D addon: without it, this script does not compile.
+#
+# Changed here: the points are projected on the main thread, all in one step. Terrain3D reads
+# material settings from the RenderingServer for each height and normal. On another thread,
+# each read waits for the renderer, and a large scatter takes minutes.
 
 @tool
 extends "base_modifier.gd"
@@ -23,6 +27,9 @@ signal projection_completed
 @export_range(0.0, 1.0, 0.01) var texture_threshold : float = 0.8
 
 var _terrain: Terrain3D
+var _transforms
+var _global_transform: Transform3D
+var _waiting := false # Only the main thread sets this to false
 
 
 func _init() -> void:
@@ -85,9 +92,33 @@ func _process_transforms(transforms, domain, _seed) -> void:
 		warning += """Terrain3DData is not initialized"""
 		return
 
-	# Review transforms
-	var gt: Transform3D = domain.get_global_transform()
-	var gt_inverse := gt.affine_inverse()
+	_transforms = transforms
+	_global_transform = domain.get_global_transform()
+	if OS.get_thread_caller_id() == OS.get_main_thread_id():
+		_project(transforms, _global_transform)
+		return
+
+	_waiting = true
+	_project_waiting.call_deferred()
+	while _waiting:
+		OS.delay_msec(1)
+
+
+# Releases the scatter thread, because the main thread can be about to wait for it.
+func interrupt() -> void:
+	super()
+	_waiting = false
+
+
+func _project_waiting() -> void:
+	if not _waiting:
+		return
+	if is_instance_valid(_terrain) and _terrain.data:
+		_project(_transforms, _global_transform)
+	_waiting = false
+
+
+func _project(transforms, gt: Transform3D) -> void:
 	var new_transforms_array: Array[Transform3D] = []
 	var remapped_max_slope: float = remap(max_slope, 0.0, 90.0, 0.0, 1.0)
 	for i in transforms.list.size():

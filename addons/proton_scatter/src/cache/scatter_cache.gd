@@ -46,6 +46,7 @@ var _scene_root: Node
 var _scatter_nodes: Dictionary # Key: ProtonScatter, Value: cached version
 var _local_cache_changed: bool = false
 var _save_thread: Thread = Thread.new()
+var _waiting_for_rebuild: bool = false
 
 
 func _ready() -> void:
@@ -131,8 +132,20 @@ func update_cache() -> void:
 		printerr("Cache file path is empty.")
 		return
 
+	if _waiting_for_rebuild:
+		return # The update that waits stores the latest result
+
 	_purge_outdated_nodes()
 	_discover_scatter_nodes(_scene_root)
+
+	# A save directly after a change must not store the old transforms.
+	_waiting_for_rebuild = true
+	while _scatter_nodes.keys().any(func(s): return is_instance_valid(s) and s.is_rebuilding()):
+		await get_tree().process_frame
+		if not is_inside_tree():
+			return
+	_waiting_for_rebuild = false
+	_purge_outdated_nodes()
 
 	if not _local_cache:
 		_local_cache = ProtonScatterCacheResource.new()
@@ -273,5 +286,8 @@ func save_cache() -> void:
 
 
 func _exit_tree() -> void:
+	if _waiting_for_rebuild:
+		_waiting_for_rebuild = false
+		push_warning("ProtonScatter: %s closed before its scatter nodes were rebuilt. Open the scene and save it again to update the cache." % _scene_root.name)
 	if _save_thread.is_started():
 		_save_thread.wait_to_finish()
